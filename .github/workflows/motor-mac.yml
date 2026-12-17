@@ -1,0 +1,153 @@
+# Compiles whisper-cli for Apple silicon Macs (Metal, no Homebrew needed) for every stable whisper.cpp release
+# and publishes it as a release of this repo. The Parla panel downloads it from here.
+name: Motor para Mac
+
+on:
+  schedule:
+    - cron: "37 */6 * * *"          # every 6 hours: is there a new whisper.cpp release?
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión de whisper.cpp (ej. 1.9.5). Vacío = la última estable"
+        required: false
+        default: ""
+      force:
+        description: "Volver a compilarla aunque ya exista"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: motor-mac
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      commit: ${{ steps.v.outputs.commit }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            tag="v${INPUT_VERSION#v}"
+          else
+            tag=$(gh api repos/ggml-org/whisper.cpp/releases/latest --jq .tag_name)   # newest non-prerelease
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Tag raro: $tag"; exit 1; }
+          commit=$(gh api "repos/ggml-org/whisper.cpp/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "No pude resolver el commit de $tag"; exit 1; }
+          build=true
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${INPUT_FORCE:-false}" != "true" ]; then build=false; fi
+          echo "whisper.cpp $tag = $commit · compilar: $build"
+          { echo "tag=$tag"; echo "commit=$commit"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-15          # Apple silicon (arm64)
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - name: Código fuente oficial (y verificar el commit)
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$TAG" https://github.com/ggml-org/whisper.cpp.git src
+          got=$(git -C src rev-parse HEAD)
+          [ "$got" = "$COMMIT" ] || { echo "El commit no coincide: $got != $COMMIT"; exit 1; }
+
+      - name: Compilar (estático, Metal embebido, arm64, macOS 13+)
+        run: |
+          set -euo pipefail
+          cmake -S src -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_BLAS=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            -DWHISPER_SDL2=OFF
+          cmake --build build --config Release --target whisper-cli -j "$(sysctl -n hw.ncpu)"
+          mkdir -p pkg
+          cp build/bin/whisper-cli pkg/whisper-cli
+          cp src/LICENSE pkg/whisper.cpp-LICENSE
+          strip -x pkg/whisper-cli
+          codesign --force --sign - pkg/whisper-cli      # ad-hoc signature, required on Apple silicon
+
+      - name: Revisar que no dependa de nada externo
+        run: |
+          set -euo pipefail
+          otool -L pkg/whisper-cli
+          if otool -L pkg/whisper-cli | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/Library/)'; then
+            echo "Depende de bibliotecas que no vienen con macOS"; exit 1
+          fi
+          [ "$(lipo -archs pkg/whisper-cli)" = "arm64" ] || { echo "No es arm64"; exit 1; }
+          otool -l pkg/whisper-cli | grep -A3 LC_BUILD_VERSION
+
+      - name: Archivos de prueba (modelo base, VAD de Silero y un audio, verificados)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          want=$(curl -fsSL https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/main \
+            | python3 -c 'import json,sys; print(next(f["lfs"]["oid"] for f in json.load(sys.stdin) if f["path"]=="ggml-base.bin"))')
+          [ "$(shasum -a 256 ggml-base.bin | cut -d" " -f1)" = "$want" ] || { echo "SHA del modelo no coincide"; exit 1; }
+          # the same VAD model Parla ships (vad/ggml-silero-v6.2.0.bin)
+          curl -fsSL -o vad.bin https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin
+          [ "$(shasum -a 256 vad.bin | cut -d" " -f1)" = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987" ] || { echo "SHA del VAD no coincide"; exit 1; }
+          # whisper.cpp's own sample (JFK), as 16 kHz mono WAV like Parla's audio
+          afconvert -f WAVE -d LEI16@16000 -c 1 src/samples/jfk.mp3 prueba.wav
+
+      - name: Probar como lo usa Parla
+        run: |
+          set -euo pipefail
+          ./pkg/whisper-cli --version
+          ./pkg/whisper-cli --help > help.txt 2>&1 || true
+          for opt in '-ml N' '-sow' '--vad' '-vm' '-pp' '-osrt'; do grep -q -- "$opt" help.txt || { echo "Falta la opción $opt"; exit 1; }; done
+          run() { ./pkg/whisper-cli -m ggml-base.bin -l en -osrt -ml 1 -sow --vad -vm vad.bin -pp -of out -f prueba.wav "$@" > /dev/null 2> err.txt; }
+          if ! run; then
+            echo "Falló con GPU (el runner virtual puede no tener Metal completo); pruebo con CPU"; tail -20 err.txt; run -ng
+          fi
+          grep -q vad_segment_info err.txt || { echo "No informa los tramos de voz (VAD)"; exit 1; }
+          grep -E "using .* backend|ggml_metal" err.txt | head -5 || true
+          n=$(grep -c -- '-->' out.srt); echo "Palabras: $n"; grep -v -e '-->' -e '^[0-9]*$' -e '^$' out.srt | tr '\n' ' '; echo
+          [ "$n" -ge 10 ] || { echo "La prueba salió casi vacía"; exit 1; }
+
+      - name: Empaquetar
+        run: |
+          set -euo pipefail
+          v="${TAG#v}"
+          cat > pkg/engine.json <<JSON
+          {"tag": "$TAG", "version": "$v", "commit": "$COMMIT", "metal": true, "arch": "arm64", "macos_min": "13.0",
+           "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "run": "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"}
+          JSON
+          (cd pkg && zip -X -q ../parla-whisper-mac-arm64.zip whisper-cli whisper.cpp-LICENSE engine.json)
+          shasum -a 256 parla-whisper-mac-arm64.zip | tee parla-whisper-mac-arm64.zip.sha256
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" parla-whisper-mac-arm64.zip parla-whisper-mac-arm64.zip.sha256 --clobber
+          else
+            gh release create "$TAG" parla-whisper-mac-arm64.zip parla-whisper-mac-arm64.zip.sha256 \
+              --title "whisper.cpp ${TAG#v} para Mac" \
+              --notes "whisper-cli de [whisper.cpp $TAG](https://github.com/ggml-org/whisper.cpp/releases/tag/$TAG) (commit \`$COMMIT\`), compilado para Mac con Apple silicon (Metal, macOS 13+). Lo instala el panel Parla."
+          fi
